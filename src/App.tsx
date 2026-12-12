@@ -28,6 +28,12 @@ const EMPTY_REDACTION: RedactionReport = {
     internal_network: 0,
     sensitive_id: 0,
   },
+  pseudonymizedCounts: {
+    user: 0,
+    session: 0,
+    trace: 0,
+    request: 0,
+  },
   findings: [],
   promptInjectionFindings: [],
 };

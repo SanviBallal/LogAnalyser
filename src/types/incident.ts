@@ -45,10 +45,19 @@ export interface PromptInjectionFinding {
   safeSnippet: string;
 }
 
+export interface PseudonymizationCounts {
+  user: number;
+  session: number;
+  trace: number;
+  request: number;
+}
+
 export interface RedactionReport {
   redactedText: string;
   totalRedactions: number;
   byCategory: Record<RedactionCategory, number>;
+  /** Aggregate counts of distinct pseudonymized identifiers — never exposes raw-to-pseudonym mapping */
+  pseudonymizedCounts: PseudonymizationCounts;
   findings: RedactionFinding[];
   promptInjectionFindings: PromptInjectionFinding[];
 }
@@ -63,6 +72,7 @@ export interface ParsedLogEntry {
   timezone: string | null;
   hasMissingTimestamp: boolean;
   hasMalformedTimestamp: boolean;
+  embeddedTimestamps: Array<{ value: string; timezone: string | null }>;
   severity: LogSeverity;
   service: string;
   hostname: string | null;
@@ -94,7 +104,7 @@ export interface LogCluster {
   firstSeen: string | null;
   lastSeen: string | null;
   sampleLineNumbers: number[];
-  /** Preserved original (redacted) representative log entry as supporting evidence */
+  /** Preserved original (sanitized) representative log entry as supporting evidence */
   representativeLog: string;
   sampleMessage: string;
   sampleStackTrace: string | null;
@@ -117,19 +127,25 @@ export interface ServiceMismatchWarning {
   message: string;
 }
 
+export type CorrelationEvidenceBasis =
+  | 'direct_id_correlation'
+  | 'temporal_correlation_only';
+
 export interface CorrelatedChain {
   correlationId: string;
   correlationType: 'request_id' | 'trace_id' | 'temporal_window';
+  evidenceBasis: CorrelationEvidenceBasis;
   services: string[];
   firstTimestamp: string | null;
   lastTimestamp: string | null;
   eventCount: number;
   summary: string;
-  /** Strictly distinguishes correlation from proven causation */
+  /** Strictly distinguishes direct ID correlation or temporal co-occurrence from proven causation */
   causationNote: string;
   events: Array<{
     lineNumber: number;
     timestamp: string;
+    timezone: string | null;
     service: string;
     role: ServiceRole;
     severity: LogSeverity;
@@ -137,13 +153,30 @@ export interface CorrelatedChain {
   }>;
 }
 
+export type CrossServiceStatus =
+  | 'single_service_only'
+  | 'multi_service_correlated'
+  | 'multi_service_uncorrelated';
+
 export interface CrossServiceCorrelation {
+  status: CrossServiceStatus;
   isMultiService: boolean;
   detectedServices: DetectedServiceInfo[];
   correlatedChains: CorrelatedChain[];
-  dependencyHints: string[];
+  /** Only observed chronological sequences backed by direct shared trace/request IDs — never guessed */
+  observedSequences: string[];
   /** Clear statement when only a single service's logs were supplied */
   limitationNote: string | null;
+}
+
+export interface TimezoneAudit {
+  observedTimezones: string[];
+  hasNaiveOuterTimestamps: boolean;
+  hasEmbeddedMessageTimestamps: boolean;
+  hasNaiveEmbeddedTimestamps: boolean;
+  hasMixedTimezones: boolean;
+  /** Explicit qualification when elapsed-time or clock-skew math cannot assume matching timezones */
+  qualificationNote: string | null;
 }
 
 export interface EdgeCaseNotice {
@@ -153,7 +186,8 @@ export interface EdgeCaseNotice {
     | 'malformed_timestamps'
     | 'multiline_tracebacks'
     | 'malformed_lines'
-    | 'prompt_injection_flagged';
+    | 'prompt_injection_flagged'
+    | 'timezone_incomplete';
   title: string;
   detail: string;
   count: number;
@@ -161,15 +195,29 @@ export interface EdgeCaseNotice {
 
 export type TokenCountMethod = 'gemini_count_tokens' | 'estimated_chars_div_4';
 
+export type SelectedPayloadMode = 'condensed' | 'sanitized_raw';
+
 export interface CompressionSummary {
+  /** Total physical lines in the input buffer (trailing EOF newline excluded) */
+  physicalLines: number;
+  /** Non-blank lines in the input buffer */
+  nonEmptyLines: number;
+  /** Alias for physicalLines kept for backward compatibility */
   rawLines: number;
   processedLines: number;
+  /** Parsed logical log events (multiline stack traces folded into 1 event) */
   parsedEntries: number;
   exactDuplicatesRemoved: number;
   similarEntriesMerged: number;
+  /** Unique normalized error/event patterns */
   condensedPatterns: number;
   rawEstimatedTokens: number;
   compressedEstimatedTokens: number;
+  /** Exact token count of the payload actually selected for Gemini */
+  effectiveLlmTokens: number;
+  /** Selects sanitized_raw automatically when condensed representation adds token overhead */
+  selectedPayloadMode: SelectedPayloadMode;
+  selectedPayloadForLlm: string;
   tokenCountMethod: TokenCountMethod;
   tokenDelta: number;
   tokenReductionPct: number;
@@ -181,6 +229,7 @@ export interface CompressionSummary {
   detectedServices: DetectedServiceInfo[];
   serviceMismatch: ServiceMismatchWarning | null;
   crossServiceCorrelation: CrossServiceCorrelation;
+  timezoneAudit: TimezoneAudit;
   topClusters: LogCluster[];
   allEntries: ParsedLogEntry[];
   edgeCases: EdgeCaseNotice[];
@@ -250,6 +299,7 @@ export interface IncidentAnalysis {
   rootCauses: RootCauseHypothesis[];
   missingEvidence: string[];
   crossServiceSummary: string;
+  timezoneQualificationNote?: string | null;
   evidenceLimitationNote?: string | null;
   timeline: TimelineEvent[];
   nextSteps: DebuggingStep[];
@@ -258,12 +308,16 @@ export interface IncidentAnalysis {
   serverRedactionsApplied: number;
   promptInjectionsFlagged: number;
   backendCompression?: {
+    physicalLines: number;
+    nonEmptyLines: number;
     rawLines: number;
     parsedEntries: number;
     exactDuplicatesRemoved: number;
     condensedPatterns: number;
     rawEstimatedTokens: number;
     compressedEstimatedTokens: number;
+    effectiveLlmTokens: number;
+    selectedPayloadMode: SelectedPayloadMode;
     tokenCountMethod: TokenCountMethod;
     tokenDelta: number;
     tokenReductionPct: number;
@@ -310,17 +364,22 @@ export interface BenchmarkResult {
 
 export interface VerificationTestResult {
   id: string;
-  category: 'sample_incident' | 'edge_case';
+  category: 'sample_incident' | 'edge_case' | 'auth_incident';
   name: string;
   passed: boolean;
   detail: string;
   metrics?: {
+    physicalLines?: number;
+    nonEmptyLines?: number;
+    parsedEntries?: number;
     rawLines?: number;
     condensedPatterns?: number;
     exactDuplicatesRemoved?: number;
     errorCount?: number;
     rawTokens?: number;
     compressedTokens?: number;
+    effectiveLlmTokens?: number;
+    selectedPayloadMode?: SelectedPayloadMode;
     tokenReductionPct?: number;
     isTokenOverhead?: boolean;
     processingTimeMs: number;

@@ -196,6 +196,26 @@ function buildMultiServiceCascadeLogs(): string {
   return lines.join('\n');
 }
 
+function buildAuthJwtTraceCascadeLogs(): string {
+  const lines: string[] = [
+    '2026-12-02T18:05:10.012Z INFO [api-gateway] POST /api/v1/session/refresh status=200 user=u_48219 session_id=sess_auth901 traceId=9f8e7d6c5b4a request_id=req_auth001',
+    '2026-12-02T18:05:12.140Z WARN [auth-service] JWT expired at 2026-12-02 18:04:50 (exp=1796234690) user=u_48219 session_id=sess_auth901 traceId=9f8e7d6c5b4a request_id=req_auth002 token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1XzQ4MjE5In0.demoSig9988',
+    '2026-12-02T18:05:12.310Z WARN [auth-service] Token nbf claim rejected due to clock skew (nbf=2026-12-02 18:06:00, server_time=2026-12-02T18:05:12.310Z) user=u_48219 traceId=9f8e7d6c5b4a',
+    '2026-12-02T18:05:12.480Z ERROR [session-store] Refresh token lookup failed: key expired in redis cluster user=u_48219 session_id=sess_auth901 traceId=9f8e7d6c5b4a refresh_token=rt_live_demo_secret_88412',
+    '2026-12-02T18:05:12.515Z ERROR [auth-service] POST /api/v1/session/refresh status=401 Failed token refresh for user=u_48219 session_id=sess_auth901 traceId=9f8e7d6c5b4a request_id=req_auth002',
+    '2026-12-02T18:05:12.540Z ERROR [api-gateway] POST /api/v1/session/refresh status=401 Upstream auth-service rejected token refresh user=u_48219 traceId=9f8e7d6c5b4a request_id=req_auth002',
+  ];
+
+  for (let i = 0; i < 14; i++) {
+    const sec = String(13 + i).padStart(2, '0');
+    lines.push(
+      `2026-12-02T18:05:${sec}.200Z ERROR [auth-service] POST /api/v1/session/refresh status=401 Failed token refresh for user=u_48219 session_id=sess_auth901 traceId=9f8e7d6c5b4a request_id=req_auth${10 + i}`
+    );
+  }
+
+  return lines.join('\n');
+}
+
 export const INCIDENT_FIXTURES: IncidentFixture[] = [
   {
     id: 'payments-db-timeout',
@@ -332,10 +352,39 @@ export const INCIDENT_FIXTURES: IncidentFixture[] = [
       },
     ],
   },
+  {
+    id: 'auth-jwt-trace-cascade',
+    name: 'Auth JWT Expiry, Skew & Refresh Failure (3 services)',
+    service: 'multi-service',
+    timeWindow: 'last 15 minutes',
+    scenarioSummary:
+      'Authentication incident across api-gateway, auth-service, and session-store sharing traceId with expired JWT, clock skew nbf rejection, naive embedded timestamps, and failed refresh token lookup.',
+    rawLogs: buildAuthJwtTraceCascadeLogs(),
+    plantedRootCauses: [
+      {
+        id: 'rc-auth-jwt-skew',
+        label: 'Expired JWT & clock skew rejecting nbf claim in auth-service',
+        description:
+          'auth-service rejects tokens due to expiry and nbf clock skew while outer UTC and embedded naive timestamps require timezone qualification.',
+        matchTerms: ['jwt', 'expired', 'clock skew', 'nbf', 'auth-service', '401'],
+        minimumTermMatches: 2,
+      },
+      {
+        id: 'rc-auth-refresh-store',
+        label: 'Expired refresh token key in session-store causing 401 refresh failures',
+        description:
+          'session-store fails refresh token lookup in Redis, cascading into HTTP 401 responses at auth-service and api-gateway.',
+        matchTerms: ['refresh', 'session-store', 'redis', '401', 'expired', 'token'],
+        minimumTermMatches: 2,
+      },
+    ],
+  },
 ];
 
 export const SERVICE_OPTIONS = [
   'payments-api',
+  'auth-service',
+  'session-store',
   'nginx-edge',
   'billing-worker',
   'orders-service',

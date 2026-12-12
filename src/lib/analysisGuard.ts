@@ -44,6 +44,9 @@ const ENV_CONFIG_REGEX =
 const UNSUPPORTED_NO_CASCADE_REGEX =
   /\b(?:no\s+cascading\s+failures?(?:\s+(?:occurred|were\s+observed|detected))?|no\s+broader\s+impact|isolated\s+single\s+event\s+with\s+no\s+downstream\s+impact)\b/gi;
 
+const FALSE_MULTI_SERVICE_SUCCESS_REGEX =
+  /\b(?:multi-?service\s+(?:correlation|analysis)\s+(?:succeeded|completed\s+successfully|confirmed)|cross-?service\s+causation\s+(?:confirmed|proven))\b/gi;
+
 const CONFIDENCE_ORDER: Record<ConfidenceLevel, number> = {
   high: 3,
   medium: 2,
@@ -166,6 +169,7 @@ export interface ValidateAnalysisContext {
   parsedEntries: number;
   isMultiService?: boolean;
   detectedServiceNames?: string[];
+  timezoneQualificationNote?: string | null;
   modelName: string;
   serverRedactionsApplied: number;
   promptInjectionsFlagged?: number;
@@ -349,17 +353,23 @@ export function parseAndValidateAnalysisResponse(
       ? modelMissingEvidence
       : Array.from(new Set(rootCauses.flatMap((rc) => rc.missingEvidence))).slice(0, 6);
 
-  // Cross-service correlation summary (enforces single-service honesty)
+  // Cross-service correlation summary (enforces single-service honesty & forbids false multi-service claims)
   const rawCrossService =
     typeof parsed.crossServiceSummary === 'string' && parsed.crossServiceSummary.trim()
       ? parsed.crossServiceSummary.trim()
       : '';
+  const hasUnsafeSingleServiceClaim =
+    UNSUPPORTED_NO_CASCADE_REGEX.test(rawCrossService) ||
+    FALSE_MULTI_SERVICE_SUCCESS_REGEX.test(rawCrossService);
+  UNSUPPORTED_NO_CASCADE_REGEX.lastIndex = 0;
+  FALSE_MULTI_SERVICE_SUCCESS_REGEX.lastIndex = 0;
+
   const crossServiceSummary = isMultiService
     ? rawCrossService ||
-      `Logs span multiple services (${(ctx.detectedServiceNames ?? []).join(', ')}); inspect correlated request/trace chains below to distinguish correlation from proven causation.`
-    : rawCrossService && !UNSUPPORTED_NO_CASCADE_REGEX.test(rawCrossService)
+      `Logs span multiple services (${(ctx.detectedServiceNames ?? []).join(', ')}); inspect correlated trace/request chains below to distinguish direct ID correlation from temporal co-occurrence.`
+    : rawCrossService && !hasUnsafeSingleServiceClaim
     ? rawCrossService
-    : `Single-service log coverage (${ctx.serviceName} only): cross-service correlation and upstream/downstream cascading impact cannot be determined without logs from adjacent services.`;
+    : `Single-service log coverage (${ctx.serviceName} only): multi-service analysis was not performed, and cross-service cascading impact cannot be determined without logs from adjacent services.`;
 
   const nextSteps: DebuggingStep[] = Array.isArray(parsed.nextSteps)
     ? (parsed.nextSteps as Array<Record<string, unknown>>)
@@ -418,6 +428,7 @@ export function parseAndValidateAnalysisResponse(
     rootCauses,
     missingEvidence,
     crossServiceSummary,
+    timezoneQualificationNote: ctx.timezoneQualificationNote ?? null,
     evidenceLimitationNote,
     timeline: (parsed.timeline as Array<Record<string, unknown>>).map((node, idx) => ({
       id: typeof node.id === 'string' && node.id ? node.id : `tl-${idx + 1}`,

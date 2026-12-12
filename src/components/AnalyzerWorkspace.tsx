@@ -219,6 +219,10 @@ export function AnalyzerWorkspace({
   const effectiveCompressedTokens =
     analysis?.backendCompression?.compressedEstimatedTokens ??
     compression.compressedEstimatedTokens;
+  const effectiveLlmTokens =
+    analysis?.backendCompression?.effectiveLlmTokens ?? compression.effectiveLlmTokens;
+  const effectivePayloadMode =
+    analysis?.backendCompression?.selectedPayloadMode ?? compression.selectedPayloadMode;
   const effectiveTokenMethod =
     analysis?.backendCompression?.tokenCountMethod ?? compression.tokenCountMethod;
   const effectiveProcessingMs =
@@ -226,15 +230,22 @@ export function AnalyzerWorkspace({
   const effectiveExactDups =
     analysis?.backendCompression?.exactDuplicatesRemoved ??
     compression.exactDuplicatesRemoved;
+  const effectivePhysicalLines =
+    analysis?.backendCompression?.physicalLines ?? compression.physicalLines;
+  const effectiveNonEmptyLines =
+    analysis?.backendCompression?.nonEmptyLines ?? compression.nonEmptyLines;
+  const effectiveParsedEntries =
+    analysis?.backendCompression?.parsedEntries ?? compression.parsedEntries;
 
   const tokenMethodShort =
     effectiveTokenMethod === 'gemini_count_tokens'
       ? 'Gemini countTokens'
       : 'Est. (~4 chars/tok)';
 
-  const tokenSummaryLabel = effectiveIsOverhead
-    ? `+${Math.abs(effectiveReductionPct)}% token overhead`
-    : `${effectiveReductionPct}% token reduction`;
+  const tokenSummaryLabel =
+    effectivePayloadMode === 'sanitized_raw'
+      ? `Sanitized raw sent (${effectiveLlmTokens} tok; avoided +${Math.abs(effectiveReductionPct)}% condensed overhead)`
+      : `${effectiveReductionPct}% token reduction (${effectiveRawTokens}→${effectiveLlmTokens})`;
 
   const timelineServices = useMemo(() => {
     const set = new Set<string>();
@@ -392,11 +403,13 @@ export function AnalyzerWorkspace({
           ))}
         </div>
 
-        {/* Measured Token Optimization & Preprocessing Performance Strip */}
+        {/* Measured Token Optimization & Accurate Line/Event Accounting Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 rounded-lg border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0E1525] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.03)] divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800/90">
           <div className="px-4 py-3.5">
             <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              {effectiveIsOverhead ? 'Token Overhead' : 'Measured Token Reduction'}
+              {effectivePayloadMode === 'sanitized_raw'
+                ? 'Adaptive Payload (Sanitized Raw)'
+                : 'Measured Token Reduction'}
             </div>
             <div
               className={`mt-1 font-mono text-xl font-semibold tabular-nums ${
@@ -405,26 +418,29 @@ export function AnalyzerWorkspace({
                   : 'text-blue-600 dark:text-blue-400'
               }`}
             >
-              {effectiveIsOverhead
-                ? `+${Math.abs(effectiveReductionPct)}%`
+              {effectivePayloadMode === 'sanitized_raw'
+                ? `${effectiveLlmTokens.toLocaleString()} tok sent`
                 : `-${effectiveReductionPct}%`}
             </div>
             <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-              {effectiveRawTokens.toLocaleString()} →{' '}
+              Raw {effectiveRawTokens.toLocaleString()} vs condensed{' '}
               {effectiveCompressedTokens.toLocaleString()} · {tokenMethodShort}
             </div>
           </div>
 
           <div className="px-4 py-3.5">
             <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Duplicates &amp; Unique Patterns
+              Line &amp; Event Accounting
             </div>
             <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-slate-900 dark:text-white">
+              {effectiveParsedEntries.toLocaleString()}{' '}
+              {effectiveParsedEntries === 1 ? 'event' : 'events'} ·{' '}
               {compression.condensedPatterns.toLocaleString()} patterns
             </div>
             <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-              {effectiveExactDups.toLocaleString()} exact dups ·{' '}
-              {compression.similarEntriesMerged.toLocaleString()} grouped
+              {effectivePhysicalLines.toLocaleString()} physical ·{' '}
+              {effectiveNonEmptyLines.toLocaleString()} non-empty · {effectiveExactDups}{' '}
+              exact dups
             </div>
           </div>
 
@@ -445,14 +461,18 @@ export function AnalyzerWorkspace({
 
           <div className="px-4 py-3.5">
             <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Pre-processing &amp; Security
+              Pre-processing &amp; Privacy
             </div>
             <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
               {effectiveProcessingMs} ms
             </div>
             <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
               {redaction.totalRedactions} masked ·{' '}
-              {redaction.promptInjectionFindings.length} injection flags
+              {redaction.pseudonymizedCounts.user +
+                redaction.pseudonymizedCounts.session +
+                redaction.pseudonymizedCounts.trace +
+                redaction.pseudonymizedCounts.request}{' '}
+              pseudonymized IDs
             </div>
           </div>
         </div>
@@ -479,7 +499,11 @@ export function AnalyzerWorkspace({
               <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
                 ·
               </span>
-              <span>{compression.rawLines.toLocaleString()} lines</span>
+              <span>
+                {compression.physicalLines.toLocaleString()} physical /{' '}
+                {compression.nonEmptyLines.toLocaleString()} non-empty /{' '}
+                {compression.parsedEntries.toLocaleString()} events
+              </span>
               <span aria-hidden="true" className="text-slate-400 dark:text-slate-600">
                 ·
               </span>
@@ -610,8 +634,8 @@ export function AnalyzerWorkspace({
                   />
                 ) : (
                   <pre className="w-full h-64 lg:h-72 p-4 font-mono text-xs leading-relaxed text-slate-700 dark:text-slate-200 overflow-auto whitespace-pre-wrap break-words">
-                    {compression.compressedPromptPayload ||
-                      'Paste logs or upload a log file to preview the condensed summary sent to the LLM.'}
+                    {compression.selectedPayloadForLlm ||
+                      'Paste logs or upload a log file to preview the exact sanitized payload sent to Gemini.'}
                   </pre>
                 )}
               </div>
@@ -778,12 +802,26 @@ export function AnalyzerWorkspace({
                   />
                   <span>
                     <strong>
-                      Small-input token overhead (+{Math.abs(effectiveReductionPct)}%):
+                      Adaptive payload fallback (avoided +{Math.abs(effectiveReductionPct)}%
+                      condensed overhead):
                     </strong>{' '}
-                    With only {compression.rawLines} raw lines, structured cluster headers add{' '}
-                    {Math.abs(effectiveRawTokens - effectiveCompressedTokens)} tokens compared
-                    to raw text ({tokenMethodShort}). Compression yields net savings on
-                    repetitive multi-line outages.
+                    Condensed headers would use {effectiveCompressedTokens} tokens vs{' '}
+                    {effectiveRawTokens} raw sanitized tokens ({tokenMethodShort}). Sending
+                    the smaller sanitized raw logs directly to Gemini while preserving full
+                    diagnostic evidence.
+                  </span>
+                </div>
+              )}
+
+              {compression.timezoneAudit.qualificationNote && (
+                <div className="flex items-start gap-2 p-2.5 rounded-md border border-sky-500/30 bg-sky-500/10 text-xs text-sky-900 dark:text-sky-200">
+                  <AlertCircle
+                    className="w-4 h-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    <strong>Timezone qualification:</strong>{' '}
+                    {compression.timezoneAudit.qualificationNote}
                   </span>
                 </div>
               )}
@@ -1159,12 +1197,12 @@ export function AnalyzerWorkspace({
                       className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0"
                       aria-hidden="true"
                     />
-                    <span>Cross-Service Correlation &amp; Dependency View</span>
+                    <span>Cross-Service Correlation</span>
                   </h3>
                   <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    {compression.crossServiceCorrelation.isMultiService
-                      ? `${compression.crossServiceCorrelation.detectedServices.length} services detected · ${compression.crossServiceCorrelation.correlatedChains.length} correlated chain(s)`
-                      : 'Single-service log coverage'}
+                    {compression.crossServiceCorrelation.status === 'single_service_only'
+                      ? 'Single-service only (multi-service correlation not performed)'
+                      : `${compression.crossServiceCorrelation.detectedServices.length} services detected · ${compression.crossServiceCorrelation.correlatedChains.length} correlated chain(s)`}
                   </span>
                 </div>
 
@@ -1172,16 +1210,21 @@ export function AnalyzerWorkspace({
                   {analysis.crossServiceSummary}
                 </p>
 
-                {compression.crossServiceCorrelation.dependencyHints.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-blue-700 dark:text-blue-300">
-                    {compression.crossServiceCorrelation.dependencyHints.map((hint, idx) => (
-                      <span
-                        key={idx}
-                        className="px-2.5 py-1 rounded border border-blue-500/30 bg-blue-500/10"
-                      >
-                        {hint}
-                      </span>
-                    ))}
+                {compression.crossServiceCorrelation.observedSequences.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Observed chronological sequences (backed by direct shared IDs — correlation, not proven dependency):
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-blue-700 dark:text-blue-300">
+                      {compression.crossServiceCorrelation.observedSequences.map((seq, idx) => (
+                        <span
+                          key={idx}
+                          className="px-2.5 py-1 rounded border border-blue-500/30 bg-blue-500/10"
+                        >
+                          {seq}
+                        </span>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -1194,14 +1237,27 @@ export function AnalyzerWorkspace({
                           className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1525] space-y-1.5 text-xs"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                              {chain.correlationType === 'trace_id'
-                                ? 'Trace ID'
-                                : chain.correlationType === 'request_id'
-                                ? 'Request ID'
-                                : 'Temporal Window'}
-                              : {chain.correlationId}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                {chain.correlationType === 'trace_id'
+                                  ? 'Trace ID'
+                                  : chain.correlationType === 'request_id'
+                                  ? 'Request ID'
+                                  : 'Temporal Window'}
+                                : {chain.correlationId}
+                              </span>
+                              <span
+                                className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                  chain.evidenceBasis === 'direct_id_correlation'
+                                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                }`}
+                              >
+                                {chain.evidenceBasis === 'direct_id_correlation'
+                                  ? 'Direct ID evidence'
+                                  : 'Temporal correlation only'}
+                              </span>
+                            </div>
                             <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                               {chain.services.join(' → ')} ({chain.eventCount} events)
                             </span>
@@ -1216,10 +1272,10 @@ export function AnalyzerWorkspace({
                                 className="flex items-start gap-2 text-slate-700 dark:text-slate-300"
                               >
                                 <span className="text-slate-400 shrink-0 tabular-nums">
-                                  L{ev.lineNumber} {formatShortTime(ev.timestamp)}
+                                  L{ev.lineNumber} {ev.timestamp}
                                 </span>
                                 <span className="text-blue-600 dark:text-blue-400 shrink-0">
-                                  [{ev.service}:{ev.role}]
+                                  [{ev.service}]
                                 </span>
                                 <span className="truncate">{ev.message}</span>
                               </div>

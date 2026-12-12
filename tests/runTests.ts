@@ -45,11 +45,10 @@ async function postJson(
 }
 
 async function main() {
-  console.log('=== Incident Log Analyzer V3 — Automated Verification Suite ===\n');
+  console.log('=== Incident Log Analyzer — Automated Verification Suite ===\n');
 
   const suiteResults = runDiagnosticsSuite();
 
-  // Live Express endpoint edge-case tests: missing API key, empty payload & /api/preprocess
   const originalKey = process.env.GEMINI_API_KEY;
   const app = createApp();
   const server = await new Promise<http.Server>((resolve) => {
@@ -58,46 +57,73 @@ async function main() {
   const port = (server.address() as AddressInfo).port;
 
   try {
+    // 1. Live HTTP check: small auth log via /api/preprocess with real Gemini countTokens (when key configured)
+    const tLive = performance.now();
+    const smallAuthRes = await postJson(port, '/api/preprocess', {
+      rawLogs:
+        '2026-12-02T18:05:12.140Z ERROR [auth-service] JWT expired at 2026-12-02 18:04:50 user=u_48219 traceId=9f8e7d6c5b4a\n',
+      serviceName: 'auth-service',
+    });
+    const smallComp = smallAuthRes.body.compression as Record<string, unknown> | undefined;
+    const smallAuthPassed =
+      smallAuthRes.status === 200 &&
+      smallComp?.physicalLines === 1 &&
+      smallComp?.nonEmptyLines === 1 &&
+      smallComp?.parsedEntries === 1 &&
+      smallComp?.selectedPayloadMode === 'sanitized_raw' &&
+      smallComp?.isTokenOverhead === true &&
+      typeof smallComp?.selectedPayloadForLlm === 'string' &&
+      smallComp.selectedPayloadForLlm.includes('user=[USER_001]') &&
+      smallComp.selectedPayloadForLlm.includes('traceId=[TRACE_001]');
+
+    suiteResults.push({
+      id: 'http-small-auth-adaptive-tokens',
+      category: 'auth_incident',
+      name: 'HTTP /api/preprocess: small auth log adaptive sanitized_raw & Gemini countTokens',
+      passed: smallAuthPassed,
+      detail: smallAuthPassed
+        ? `Measured ${smallComp?.rawEstimatedTokens} raw vs ${smallComp?.compressedEstimatedTokens} condensed tokens via ${smallComp?.tokenCountMethod}; selected sanitized_raw (${smallComp?.effectiveLlmTokens} tok) with physical=1, parsed=1.`
+        : `Unexpected /api/preprocess output: status=${smallAuthRes.status}, mode=${String(smallComp?.selectedPayloadMode)}, physical=${String(smallComp?.physicalLines)}`,
+      metrics: {
+        physicalLines: Number(smallComp?.physicalLines ?? 0),
+        nonEmptyLines: Number(smallComp?.nonEmptyLines ?? 0),
+        parsedEntries: Number(smallComp?.parsedEntries ?? 0),
+        rawTokens: Number(smallComp?.rawEstimatedTokens ?? 0),
+        compressedTokens: Number(smallComp?.compressedEstimatedTokens ?? 0),
+        effectiveLlmTokens: Number(smallComp?.effectiveLlmTokens ?? 0),
+        tokenReductionPct: Number(smallComp?.tokenReductionPct ?? 0),
+        isTokenOverhead: Boolean(smallComp?.isTokenOverhead),
+        processingTimeMs: Number((performance.now() - tLive).toFixed(2)),
+      },
+    });
+
+    // 2. Live HTTP check: missing GEMINI_API_KEY 503 & empty payload 400
     const t0 = performance.now();
     process.env.GEMINI_API_KEY = '';
     const missingKeyRes = await postJson(port, '/api/analyze', {
-      rawLogs: '2026-12-02 10:14:03 ERROR db timeout after 30s',
-      serviceName: 'payments-api',
+      rawLogs: '2026-12-02T18:05:12Z ERROR [auth-service] Authentication failed',
+      serviceName: 'auth-service',
       timeWindow: 'last 1 hour',
     });
     const emptyBodyRes = await postJson(port, '/api/analyze', {
       rawLogs: '   ',
-      serviceName: 'payments-api',
+      serviceName: 'auth-service',
     });
-    const preprocessRes = await postJson(port, '/api/preprocess', {
-      rawLogs: [
-        '2026-12-02 15:10:04,318 ERROR [orders-service] pid=4821 [http-nio-8080-exec-7] java.lang.IllegalArgumentException: bad qty',
-        '2026-12-02 15:10:05,318 ERROR [orders-service] pid=4821 [http-nio-8080-exec-7] java.lang.IllegalArgumentException: bad qty',
-      ].join('\n'),
-      serviceName: 'payments-api',
-    });
-
-    const preprocessComp = preprocessRes.body.compression as
-      | Record<string, unknown>
-      | undefined;
 
     const httpPassed =
       missingKeyRes.status === 503 &&
       missingKeyRes.body.code === 'API_KEY_MISSING' &&
       emptyBodyRes.status === 400 &&
-      emptyBodyRes.body.code === 'EMPTY_LOG_INPUT' &&
-      preprocessRes.status === 200 &&
-      preprocessComp?.exactDuplicatesRemoved === 1 &&
-      Boolean(preprocessComp?.serviceMismatch);
+      emptyBodyRes.body.code === 'EMPTY_LOG_INPUT';
 
     suiteResults.push({
       id: 'edge-missing-api-key-http',
       category: 'edge_case',
-      name: 'Backend /api/analyze (missing key 503, empty 400) & /api/preprocess HTTP checks',
+      name: 'Backend /api/analyze missing API key (503) & empty payload (400) HTTP guards',
       passed: httpPassed,
       detail: httpPassed
-        ? 'Missing GEMINI_API_KEY returned HTTP 503 (API_KEY_MISSING); empty logs returned HTTP 400; /api/preprocess returned live exactDuplicatesRemoved & serviceMismatch.'
-        : `Unexpected HTTP results: missingKey=${missingKeyRes.status}, empty=${emptyBodyRes.status}, preprocess=${preprocessRes.status}`,
+        ? 'Missing GEMINI_API_KEY returned HTTP 503 (API_KEY_MISSING); empty logs returned HTTP 400 (EMPTY_LOG_INPUT).'
+        : `Unexpected HTTP results: missingKey=${missingKeyRes.status}, empty=${emptyBodyRes.status}`,
       metrics: {
         processingTimeMs: Number((performance.now() - t0).toFixed(2)),
       },
@@ -114,15 +140,17 @@ async function main() {
     const m = r.metrics;
     const metricStr = m
       ? [
-          m.rawLines !== undefined ? `lines=${m.rawLines}` : null,
+          m.physicalLines !== undefined
+            ? `phys=${m.physicalLines}${m.nonEmptyLines !== undefined ? `/nonEmpty=${m.nonEmptyLines}` : ''}${m.parsedEntries !== undefined ? `/events=${m.parsedEntries}` : ''}`
+            : null,
           m.exactDuplicatesRemoved !== undefined
             ? `exact_dups=${m.exactDuplicatesRemoved}`
             : null,
           m.errorCount !== undefined ? `errors=${m.errorCount}` : null,
           m.tokenReductionPct !== undefined
             ? m.isTokenOverhead
-              ? `token_overhead=+${Math.abs(m.tokenReductionPct)}%`
-              : `token_savings=${m.tokenReductionPct}%`
+              ? `condensed_overhead=+${Math.abs(m.tokenReductionPct)}%${m.selectedPayloadMode ? ` (sent=${m.selectedPayloadMode}:${m.effectiveLlmTokens}t)` : ''}`
+              : `token_savings=${m.tokenReductionPct}%${m.selectedPayloadMode ? ` (sent=${m.selectedPayloadMode}:${m.effectiveLlmTokens}t)` : ''}`
             : null,
           m.redactions !== undefined ? `redactions=${m.redactions}` : null,
           `time=${m.processingTimeMs}ms`,

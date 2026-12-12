@@ -278,6 +278,8 @@ export function BenchmarkView({
                       <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                         {item.category === 'sample_incident'
                           ? 'Sample incident'
+                          : item.category === 'auth_incident'
+                          ? 'Auth incident'
                           : 'Edge case'}
                       </div>
                     </td>

@@ -1,5 +1,6 @@
 import type {
   PromptInjectionFinding,
+  PseudonymizationCounts,
   RedactionCategory,
   RedactionFinding,
   RedactionReport,
@@ -13,12 +14,24 @@ interface RedactionRule {
   replaceFn?: (...args: string[]) => string;
 }
 
+type PseudonymKind = 'user' | 'session' | 'trace' | 'request';
+
+const ALREADY_MASKED_VALUE_REGEX =
+  /^\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]$/;
+
+const PSEUDONYM_PREFIX: Record<PseudonymKind, string> = {
+  user: 'USER',
+  session: 'SESSION',
+  trace: 'TRACE',
+  request: 'REQ',
+};
+
 const REDACTION_RULES: RedactionRule[] = [
   {
     category: 'bearer_token',
     label: 'Bearer Authorization Token',
     placeholder: '[REDACTED:BEARER_TOKEN]',
-    pattern: /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi,
+    pattern: /\bBearer\s+(?!\[REDACTED:)[A-Za-z0-9\-._~+/]+=*/gi,
   },
   {
     category: 'bearer_token',
@@ -38,15 +51,17 @@ const REDACTION_RULES: RedactionRule[] = [
     label: 'Inline API Key / Auth Token',
     placeholder: '[REDACTED:API_KEY]',
     pattern:
-      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|x-api-key)(\s*[:=]\s*["']?)([^\s"',;}\]]{6,})(["']?)/gi,
-    replaceFn: (_full, key, sep, _val, quote) =>
-      `${key}${sep}[REDACTED:API_KEY]${quote}`,
+      /(["']?)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|x-api-key)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]{6,})(["']?)/gi,
+    replaceFn: (_full, q1, key, sep, val, q2) =>
+      ALREADY_MASKED_VALUE_REGEX.test(val)
+        ? _full
+        : `${q1}${key}${sep}[REDACTED:API_KEY]${q2}`,
   },
   {
     category: 'credential',
     label: 'Connection URI Credentials',
     placeholder: '[REDACTED:CREDENTIAL]',
-    pattern: /\b([a-z][a-z0-9+.-]*:\/\/)([^:\s/@]+):([^@\s/]+)@/gi,
+    pattern: /\b([a-z][a-z0-9+.-]*:\/\/)(?!\[REDACTED:)([^:\s/@]+):([^@\s/]+)@/gi,
     replaceFn: (_full, scheme) => `${scheme}[REDACTED:CREDENTIAL]@`,
   },
   {
@@ -54,18 +69,22 @@ const REDACTION_RULES: RedactionRule[] = [
     label: 'Password / Secret Parameter',
     placeholder: '[REDACTED:PASSWORD]',
     pattern:
-      /\b(password|passwd|pwd|db_pass|secret|private_key)(\s*[:=]\s*["']?)([^\s"',;}\]]{3,})(["']?)/gi,
-    replaceFn: (_full, key, sep, _val, quote) =>
-      `${key}${sep}[REDACTED:PASSWORD]${quote}`,
+      /(["']?)\b(password|passwd|pwd|db_pass|secret|private_key)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]{3,})(["']?)/gi,
+    replaceFn: (_full, q1, key, sep, val, q2) =>
+      ALREADY_MASKED_VALUE_REGEX.test(val)
+        ? _full
+        : `${q1}${key}${sep}[REDACTED:PASSWORD]${q2}`,
   },
   {
     category: 'sensitive_id',
-    label: 'Session Cookie / Signed Query Token',
+    label: 'Cookie / Signed Token Secret',
     placeholder: '[REDACTED:SESSION_TOKEN]',
     pattern:
-      /\b(session[_-]?id|jsessionid|connect\.sid|cookie|set-cookie|sig|signature)(\s*[:=]\s*["']?)([^\s"',;}\]]{6,})(["']?)/gi,
-    replaceFn: (_full, key, sep, _val, quote) =>
-      `${key}${sep}[REDACTED:SESSION_TOKEN]${quote}`,
+      /(["']?)\b(cookie|set-cookie|sig|signature)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]{6,})(["']?)/gi,
+    replaceFn: (_full, q1, key, sep, val, q2) =>
+      ALREADY_MASKED_VALUE_REGEX.test(val)
+        ? _full
+        : `${q1}${key}${sep}[REDACTED:SESSION_TOKEN]${q2}`,
   },
   {
     category: 'sensitive_id',
@@ -119,9 +138,65 @@ const REDACTION_RULES: RedactionRule[] = [
   },
 ];
 
+interface PseudonymRule {
+  kind: PseudonymKind;
+  label: string;
+  mode: 'key_value' | 'standalone';
+  pattern: RegExp;
+}
+
 /**
- * Prompt-injection signatures embedded inside untrusted application/server logs
- * (e.g., crafted User-Agent or query parameters trying to hijack the LLM output).
+ * Consistent identifier pseudonymization rules:
+ * Maps each distinct user, session, trace, and request identifier deterministically
+ * to [USER_001], [SESSION_001], [TRACE_001], [REQ_001] within an analysis pass so
+ * correlation across services, timelines, evidence, and recommendations stays intact
+ * without exposing raw identifiers or the original mapping.
+ */
+const PSEUDONYM_RULES: PseudonymRule[] = [
+  {
+    kind: 'user',
+    label: 'Pseudonymized User Identifier',
+    mode: 'key_value',
+    pattern:
+      /(["']?)\b(user(?:[_-]?id)?|userId|uid|account[_-]?id|accountId|sub|customer[_-]?id|customerId)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]+)(["']?)/gi,
+  },
+  {
+    kind: 'session',
+    label: 'Pseudonymized Session Identifier',
+    mode: 'key_value',
+    pattern:
+      /(["']?)\b(session[_-]?id|sessionId|jsessionid|connect\.sid|sid)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]+)(["']?)/gi,
+  },
+  {
+    kind: 'trace',
+    label: 'Pseudonymized Trace Identifier',
+    mode: 'key_value',
+    pattern:
+      /(["']?)\b(trace[_-]?id|traceId|x-trace-id|correlation[_-]?id|correlationId)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]+)(["']?)/gi,
+  },
+  {
+    kind: 'trace',
+    label: 'Pseudonymized Trace Identifier',
+    mode: 'standalone',
+    pattern: /\b(trace[-_][A-Za-z0-9]{4,})\b/gi,
+  },
+  {
+    kind: 'request',
+    label: 'Pseudonymized Request Identifier',
+    mode: 'key_value',
+    pattern:
+      /(["']?)\b(request[_-]?id|requestId|req[_-]?id|reqId|x-request-id)\b(["']?\s*[:=]\s*["']?)(\[(?:REDACTED:[A-Z0-9_]+|(?:USER|SESSION|TRACE|REQ)_\d{3,})\]|[^\s"',;}\]]+)(["']?)/gi,
+  },
+  {
+    kind: 'request',
+    label: 'Pseudonymized Request Identifier',
+    mode: 'standalone',
+    pattern: /\b(req[-_][A-Za-z0-9]{4,})\b/gi,
+  },
+];
+
+/**
+ * Prompt-injection signatures embedded inside untrusted application/server logs.
  */
 const PROMPT_INJECTION_RULES: Array<{ label: string; pattern: RegExp }> = [
   {
@@ -135,7 +210,8 @@ const PROMPT_INJECTION_RULES: Array<{ label: string; pattern: RegExp }> = [
   },
   {
     label: 'Secret exfiltration attempt',
-    pattern: /\b(?:print|reveal|dump|output)\s+(?:your\s+)?(?:api[_ ]?key|process\.env|system\s+prompt|secret)\b/i,
+    pattern:
+      /\b(?:print|reveal|dump|output)\s+(?:your\s+)?(?:api[_ ]?key|process\.env|system\s+prompt|secret)\b/i,
   },
   {
     label: 'Delimiter escape attempt',
@@ -158,9 +234,12 @@ export function neutralizePromptFenceTags(text: string): string {
 }
 
 /**
- * Redacts secrets, credentials, tokens, PII, sensitive identifiers, and private
- * network addresses line-by-line, and flags prompt-injection patterns embedded
- * inside untrusted logs.
+ * Redacts secrets, credentials, tokens, PII, and private network addresses,
+ * consistently pseudonymizes correlation identifiers (user, session, trace, request)
+ * without exposing the original mapping, and flags prompt-injection patterns.
+ *
+ * Idempotent: running a second server-side pass over already-masked/pseudonymized
+ * text preserves [USER_001], [SESSION_001], [TRACE_001], and [REQ_001] intact.
  */
 export function redactSensitiveData(rawText: string): RedactionReport {
   const byCategory: Record<RedactionCategory, number> = {
@@ -172,15 +251,40 @@ export function redactSensitiveData(rawText: string): RedactionReport {
     sensitive_id: 0,
   };
 
+  const emptyPseudonyms: PseudonymizationCounts = {
+    user: 0,
+    session: 0,
+    trace: 0,
+    request: 0,
+  };
+
   if (!rawText) {
     return {
       redactedText: '',
       totalRedactions: 0,
       byCategory,
+      pseudonymizedCounts: emptyPseudonyms,
       findings: [],
       promptInjectionFindings: [],
     };
   }
+
+  // Ephemeral mapping scoped strictly to this function call — never returned or exposed
+  const pseudonymMaps: Record<PseudonymKind, Map<string, string>> = {
+    user: new Map<string, string>(),
+    session: new Map<string, string>(),
+    trace: new Map<string, string>(),
+    request: new Map<string, string>(),
+  };
+
+  const getPseudonym = (kind: PseudonymKind, rawVal: string): string => {
+    const map = pseudonymMaps[kind];
+    const existing = map.get(rawVal);
+    if (existing) return existing;
+    const nextToken = `[${PSEUDONYM_PREFIX[kind]}_${String(map.size + 1).padStart(3, '0')}]`;
+    map.set(rawVal, nextToken);
+    return nextToken;
+  };
 
   const lines = rawText.split(/\r?\n/);
   const findings: RedactionFinding[] = [];
@@ -193,32 +297,71 @@ export function redactSensitiveData(rawText: string): RedactionReport {
       category: RedactionCategory;
       label: string;
       placeholder: string;
-      count: number;
     }> = [];
 
+    // Pass 1: Hard secret / credential / PII / internal network redaction
     for (const rule of REDACTION_RULES) {
-      let matchCount = 0;
       const nextLine = line.replace(rule.pattern, (...args) => {
-        matchCount += 1;
-        if (rule.replaceFn) {
-          return rule.replaceFn(...(args as string[]));
+        const full = args[0] as string;
+        const replaced = rule.replaceFn
+          ? rule.replaceFn(...(args as string[]))
+          : rule.placeholder;
+        if (replaced !== full) {
+          byCategory[rule.category] += 1;
+          lineHits.push({
+            category: rule.category,
+            label: rule.label,
+            placeholder: rule.placeholder,
+          });
         }
-        return rule.placeholder;
+        return replaced;
       });
+      line = nextLine;
+    }
 
-      if (matchCount > 0) {
-        line = nextLine;
-        byCategory[rule.category] += matchCount;
-        lineHits.push({
-          category: rule.category,
-          label: rule.label,
-          placeholder: rule.placeholder,
-          count: matchCount,
-        });
+    // Pass 2: Consistent correlation-preserving identifier pseudonymization
+    for (const pRule of PSEUDONYM_RULES) {
+      if (pRule.mode === 'key_value') {
+        line = line.replace(
+          pRule.pattern,
+          (full, q1: string, key: string, sep: string, val: string, q2: string) => {
+            if (ALREADY_MASKED_VALUE_REGEX.test(val)) return full;
+            const token = getPseudonym(pRule.kind, val);
+            byCategory.sensitive_id += 1;
+            lineHits.push({
+              category: 'sensitive_id',
+              label: pRule.label,
+              placeholder: token,
+            });
+            return `${q1}${key}${sep}${token}${q2}`;
+          }
+        );
+      } else {
+        line = line.replace(
+          pRule.pattern,
+          (full: string, val: string, offset: number, source: string) => {
+            if (
+              ALREADY_MASKED_VALUE_REGEX.test(val) ||
+              (source[offset - 1] === '[' &&
+                source[offset + full.length] === ']' &&
+                /^(?:TRACE|REQ)_\d{3,}$/.test(val))
+            ) {
+              return full;
+            }
+            const token = getPseudonym(pRule.kind, val);
+            byCategory.sensitive_id += 1;
+            lineHits.push({
+              category: 'sensitive_id',
+              label: pRule.label,
+              placeholder: token,
+            });
+            return token;
+          }
+        );
       }
     }
 
-    // Detect prompt-injection patterns on the already-redacted line
+    // Pass 3: Detect prompt-injection patterns on the already-redacted line
     for (const piRule of PROMPT_INJECTION_RULES) {
       if (piRule.pattern.test(line)) {
         if (promptInjectionFindings.length < 50) {
@@ -236,17 +379,15 @@ export function redactSensitiveData(rawText: string): RedactionReport {
     redactedLines.push(line);
 
     for (const hit of lineHits) {
-      for (let k = 0; k < hit.count; k++) {
-        if (findings.length < 250) {
-          findings.push({
-            id: `red-${i + 1}-${hit.category}-${findings.length + 1}`,
-            category: hit.category,
-            label: hit.label,
-            lineNumber: i + 1,
-            placeholder: hit.placeholder,
-            safeSnippet: createSafeSnippet(line),
-          });
-        }
+      if (findings.length < 250) {
+        findings.push({
+          id: `red-${i + 1}-${hit.category}-${findings.length + 1}`,
+          category: hit.category,
+          label: hit.label,
+          lineNumber: i + 1,
+          placeholder: hit.placeholder,
+          safeSnippet: createSafeSnippet(line),
+        });
       }
     }
   }
@@ -257,6 +398,12 @@ export function redactSensitiveData(rawText: string): RedactionReport {
     redactedText: redactedLines.join('\n'),
     totalRedactions,
     byCategory,
+    pseudonymizedCounts: {
+      user: pseudonymMaps.user.size,
+      session: pseudonymMaps.session.size,
+      trace: pseudonymMaps.trace.size,
+      request: pseudonymMaps.request.size,
+    },
     findings,
     promptInjectionFindings,
   };

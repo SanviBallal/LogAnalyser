@@ -8,8 +8,10 @@ import type {
   LogFormat,
   LogSeverity,
   ParsedLogEntry,
+  SelectedPayloadMode,
   ServiceMismatchWarning,
   ServiceRole,
+  TimezoneAudit,
 } from '../types/incident.ts';
 
 export const MAX_LOG_LINES = 8000;
@@ -18,6 +20,9 @@ export const MAX_LOG_CHARS = 512_000;
 // Supported valid timestamp formats across ISO-8601, Java comma-ms, Nginx error/access, DB UTC, and Syslog
 const ISO_OR_JAVA_TIMESTAMP_REGEX =
   /^(\d{4})[-/](\d{2})[-/](\d{2})[T\s](\d{2}):(\d{2}):(\d{2})(?:[.,]\d{1,6})?(?:\s*(Z|UTC|GMT|IST|PST|PDT|EST|EDT|CET|[+-]\d{2}:?\d{2}))?/;
+
+const EMBEDDED_TIMESTAMP_REGEX =
+  /\b(\d{4}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)(?:\s*(Z|UTC|GMT|IST|PST|PDT|EST|EDT|CET|[+-]\d{2}:?\d{2}))?\b/g;
 
 const NGINX_ACCESS_TIMESTAMP_REGEX =
   /\[(\d{2})\/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\/(\d{4}):(\d{2}):(\d{2}):(\d{2})(?:\s*([+-]\d{4}|UTC|GMT|Z))?\]/;
@@ -72,6 +77,19 @@ function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
     : Date.now();
+}
+
+/**
+ * Splits text into physical lines without turning a single trailing EOF newline
+ * into an extra phantom empty line.
+ */
+function splitPhysicalLines(text: string): string[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n/g, '\n');
+  const withoutSingleTrailingEof = normalized.endsWith('\n')
+    ? normalized.slice(0, -1)
+    : normalized;
+  return withoutSingleTrailingEof.split('\n');
 }
 
 function isValidCalendarDate(
@@ -196,7 +214,58 @@ function extractTimestamp(rawLine: string): TimestampExtraction {
   };
 }
 
-function mapRawSeverity(raw: string | null, message: string, httpStatus: number | null): LogSeverity {
+/**
+ * Detects timestamps embedded inside error messages (e.g., JWT exp/nbf timestamps
+ * like "expired at 2026-12-02 18:04:50") and records whether they include an
+ * explicit timezone marker.
+ */
+function extractEmbeddedTimestamps(
+  message: string
+): Array<{ value: string; timezone: string | null }> {
+  const results: Array<{ value: string; timezone: string | null }> = [];
+  EMBEDDED_TIMESTAMP_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EMBEDDED_TIMESTAMP_REGEX.exec(message)) !== null) {
+    results.push({
+      value: match[0].trim(),
+      timezone: match[2] ?? null,
+    });
+    if (results.length >= 4) break;
+  }
+  return results;
+}
+
+/**
+ * Parses a timestamp with explicit timezone into epoch milliseconds for safe
+ * chronological sorting across services. Returns null when timezone is missing
+ * or ambiguous so naive timestamps are never silently coerced to UTC.
+ */
+function parseUtcComparableEpoch(
+  timestamp: string | null,
+  timezone: string | null
+): number | null {
+  if (!timestamp || !timezone) return null;
+  const tzNorm = timezone.toUpperCase();
+  const normalizedBase = timestamp
+    .replace(/\//g, '-')
+    .replace(',', '.')
+    .replace(/\s+(?:UTC|GMT)$/i, 'Z')
+    .replace(/\s+([+-]\d{2})(\d{2})$/, '$1:$2')
+    .replace(/\s+([+-]\d{2}:\d{2})$/, '$1')
+    .replace(' ', 'T');
+
+  if (tzNorm === 'Z' || tzNorm === 'UTC' || tzNorm === 'GMT' || /^[+-]\d{2}:?\d{2}$/.test(tzNorm)) {
+    const ms = Date.parse(normalizedBase);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function mapRawSeverity(
+  raw: string | null,
+  message: string,
+  httpStatus: number | null
+): LogSeverity {
   const token = (raw ?? '').toUpperCase();
   if (
     token === 'FATAL' ||
@@ -218,18 +287,26 @@ function mapRawSeverity(raw: string | null, message: string, httpStatus: number 
     return 'info';
   }
 
-  if (/\b(OOMKilled|exit code 137|OutOfMemoryError|MemoryError|segfault|panic|fatal)\b/i.test(message)) {
+  if (
+    /\b(OOMKilled|exit code 137|OutOfMemoryError|MemoryError|segfault|panic|fatal)\b/i.test(
+      message
+    )
+  ) {
     return 'critical';
   }
   if (
     (httpStatus !== null && httpStatus >= 500) ||
-    /\b(exception|traceback|failed|timeout|pooltimeout|504|502|503|500|refused|exhausted)\b/i.test(message)
+    /\b(exception|traceback|failed|timeout|pooltimeout|504|502|503|500|refused|exhausted|invalid_token|jwt\s+expired|authentication\s+failed)\b/i.test(
+      message
+    )
   ) {
     return 'error';
   }
   if (
     (httpStatus !== null && httpStatus >= 400) ||
-    /\b(retry|retrying|degraded|slow|threshold|429|401|not enough)\b/i.test(message)
+    /\b(retry|retrying|degraded|slow|threshold|429|401|403|not enough|clock\s+skew|expired)\b/i.test(
+      message
+    )
   ) {
     return 'warning';
   }
@@ -241,24 +318,32 @@ export function classifyServiceRole(serviceName: string): ServiceRole {
   if (/\b(nginx|envoy|haproxy|kong|gateway|edge|proxy|ingress|lb|cdn)\b/.test(s)) {
     return 'proxy';
   }
-  if (/\b(postgres|pg|mysql|mongo|redis|db|database|sql|cassandra|dynamo)\b/.test(s)) {
+  if (/\b(postgres|pg|mysql|mongo|redis|db|database|sql|cassandra|dynamo|store)\b/.test(s)) {
     return 'database';
   }
-  if (/\b(upstream|backend|core|ledger|stripe|external|partner)\b/.test(s)) {
+  if (/\b(upstream|backend|core|ledger|stripe|external|partner|idp|oauth)\b/.test(s)) {
     return 'upstream';
   }
   return 'application';
 }
 
 function extractStructuredMetadata(rawLine: string, isNginxClf: boolean) {
+  // Recognize both raw and consistently pseudonymized [REQ_001] / [TRACE_001] IDs
   const requestIdMatch =
-    rawLine.match(/\b(?:request[_-]?id|req[_-]?id|x-request-id)\s*[:=]\s*([A-Za-z0-9._-]{4,})/i) ??
+    rawLine.match(
+      /\b(?:request[_-]?id|requestId|req[_-]?id|reqId|x-request-id)\s*[:=]\s*["']?(\[REQ_\d{3,}\]|[A-Za-z0-9._-]{4,})["']?/i
+    ) ??
+    rawLine.match(/(\[REQ_\d{3,}\])/) ??
     rawLine.match(/\b(req[-_][A-Za-z0-9]{4,})\b/i);
+
   const traceIdMatch =
-    rawLine.match(/\b(?:trace[_-]?id|correlation[_-]?id|x-trace-id)\s*[:=]\s*([A-Za-z0-9._-]{4,})/i) ??
+    rawLine.match(
+      /\b(?:trace[_-]?id|traceId|correlation[_-]?id|correlationId|x-trace-id)\s*[:=]\s*["']?(\[TRACE_\d{3,}\]|[A-Za-z0-9._-]{4,})["']?/i
+    ) ??
+    rawLine.match(/(\[TRACE_\d{3,}\])/) ??
     rawLine.match(/\b(trace[-_][A-Za-z0-9]{4,})\b/i);
 
-  // PID: Nginx "1234#0:", PostgreSQL "UTC [4821]", Java "pid=4821" or "--- [thread]"
+  // PID: Nginx "1234#0:", PostgreSQL "UTC [4821]", Java "pid=4821"
   const pidMatch =
     rawLine.match(/\bpid\s*[:=]\s*(\d{2,7})\b/i) ??
     rawLine.match(/\b(\d{2,6})#\d+:/i) ??
@@ -269,14 +354,16 @@ function extractStructuredMetadata(rawLine: string, isNginxClf: boolean) {
     rawLine.match(/\bthread\s*[:=]\s*([A-Za-z0-9._-]+)/i) ??
     rawLine.match(/\[((?:http-nio|pool|worker|main|async|reactor|tomcat)[A-Za-z0-9._-]*)\]/i);
 
-  // Hostname: host=node-01 or server: api.shop.local
+  // Hostname
   const hostMatch =
     rawLine.match(/\b(?:host|hostname|node)\s*[:=]\s*([a-zA-Z0-9._-]+)/i) ??
     rawLine.match(/\bserver:\s*([a-zA-Z0-9._-]+)/i);
 
   // Client IP (including redacted private IP token)
   const clientIpMatch =
-    rawLine.match(/\bclient(?:_ip)?\s*[:=]\s*(\[REDACTED:PRIVATE_IP\]|\d{1,3}(?:\.\d{1,3}){3})/i) ??
+    rawLine.match(
+      /\bclient(?:_ip)?\s*[:=]\s*(\[REDACTED:PRIVATE_IP\]|\d{1,3}(?:\.\d{1,3}){3})/i
+    ) ??
     (isNginxClf ? rawLine.match(/^(\[REDACTED:PRIVATE_IP\]|\d{1,3}(?:\.\d{1,3}){3})\s/) : null);
 
   // Upstream IP:port or upstream URL
@@ -293,15 +380,17 @@ function extractStructuredMetadata(rawLine: string, isNginxClf: boolean) {
   const statusMatch =
     rawLine.match(/\bstatus\s*[:=]\s*([1-5]\d{2})\b/i) ??
     rawLine.match(/HTTP\/1\.[01]"\s+([1-5]\d{2})\b/) ??
-    rawLine.match(/\b([45]\d{2})\s+(?:Bad Gateway|Gateway Time-?out|Internal Server Error|Service Unavailable|Too Many Requests|Unauthorized|Forbidden)\b/i) ??
+    rawLine.match(
+      /\b([45]\d{2})\s+(?:Bad Gateway|Gateway Time-?out|Internal Server Error|Service Unavailable|Too Many Requests|Unauthorized|Forbidden)\b/i
+    ) ??
     rawLine.match(/\bcheckout\s+([45]\d{2})\s+response\b/i);
 
-  // Exception class (Java/Python/DB)
+  // Exception class
   const exceptionMatch = rawLine.match(
     /\b([A-Za-z0-9_.]*(?:Exception|Error|PoolTimeout|TimeoutError|OOMKilled))\b/
   );
 
-  // Explicit service name from metadata (service=foo, [service-name], or nginx/postgres signatures)
+  // Explicit service name from metadata
   const explicitServiceMatch =
     rawLine.match(/\bservice\s*[:=]\s*([a-zA-Z0-9._-]+)/i) ??
     rawLine.match(/\bcomponent\s*[:=]\s*([a-zA-Z0-9._-]+)/i);
@@ -338,17 +427,31 @@ function detectLogFormat(
   }
   if (
     threadId !== null ||
-    /\b(?:java\.|javax\.|org\.springframework|com\.[a-z]+\.|IllegalArgumentException|NullPointerException|PSQLException)\b/.test(rawLine)
+    /\b(?:java\.|javax\.|org\.springframework|com\.[a-z]+\.|IllegalArgumentException|NullPointerException|PSQLException)\b/.test(
+      rawLine
+    )
   ) {
     return 'java';
   }
-  if (/\b(?:Traceback|File\s+"?.*\.py"?|psycopg_pool|TypeError|MemoryError|KeyError)\b/.test(rawLine)) {
+  if (
+    /\b(?:Traceback|File\s+"?.*\.py"?|psycopg_pool|TypeError|MemoryError|KeyError)\b/.test(
+      rawLine
+    )
+  ) {
     return 'python';
   }
-  if (/\b(?:postgres|postgresql|mysql|redis|pg_stat|FATAL:\s+sorry|deadlock detected|lock_wait|db_pool)\b/i.test(rawLine)) {
+  if (
+    /\b(?:postgres|postgresql|mysql|redis|pg_stat|FATAL:\s+sorry|deadlock detected|lock_wait|db_pool)\b/i.test(
+      rawLine
+    )
+  ) {
     return 'database';
   }
-  if (/\b(?:api-gateway|gateway|edge-gateway|x-request-id|rate_limit|upstream_response_time)\b/i.test(rawLine)) {
+  if (
+    /\b(?:api-gateway|gateway|edge-gateway|x-request-id|rate_limit|upstream_response_time)\b/i.test(
+      rawLine
+    )
+  ) {
     return 'api_gateway';
   }
   return 'generic';
@@ -356,17 +459,27 @@ function detectLogFormat(
 
 /**
  * Diagnostic-preserving template normalizer:
- * Normalizes ephemeral per-request variables (UUIDs, request/trace IDs, waiting
- * queue counters, per-request latencies) WITHOUT erasing HTTP status codes,
- * exception names, exit codes, errno values, or threshold numbers.
+ * Normalizes ephemeral per-request variables (UUIDs, pseudonymized/raw request,
+ * trace, session, user IDs, waiting counters, latencies) WITHOUT erasing HTTP
+ * status codes, exception names, exit codes, errno values, or thresholds.
  */
 export function normalizeToTemplate(message: string): string {
   return message
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<UUID>')
     .replace(/\b0x[0-9a-f]+\b/gi, '<HEX>')
-    .replace(/\b(?:request_id|req_id|trace_id|correlation_id)=[^\s,;]+/gi, (m) => `${m.split('=')[0]}=<ID>`)
+    .replace(/\[REQ_\d{3,}\]/g, '<REQ_ID>')
+    .replace(/\[TRACE_\d{3,}\]/g, '<TRACE_ID>')
+    .replace(/\[SESSION_\d{3,}\]/g, '<SESSION_ID>')
+    .replace(/\[USER_\d{3,}\]/g, '<USER_ID>')
+    .replace(
+      /\b(?:request_id|requestId|req_id|trace_id|traceId|correlation_id)=[^\s,;]+/gi,
+      (m) => `${m.split('=')[0]}=<ID>`
+    )
     .replace(/\b(?:req|trace|span|tx|ord|usr|job|pod|inv|evt|batch|chunk)[-_][A-Za-z0-9]{3,}\b/gi, '<ID>')
-    .replace(/\b(waiting|upstream_latency|upstream_response_time|latency|duration|rt|rss|cache_entries|restart_count|retry_attempt)=\S+/gi, '$1=<VAL>')
+    .replace(
+      /\b(waiting|upstream_latency|upstream_response_time|latency|duration|rt|rss|cache_entries|restart_count|retry_attempt)=\S+/gi,
+      '$1=<VAL>'
+    )
     .replace(/\btook\s+\d+(?:\.\d+)?\s?(?:ms|s)\b/gi, 'took <DURATION>')
     .replace(/\bclient:\s*(?:\[REDACTED:PRIVATE_IP\]|\d{1,3}(?:\.\d{1,3}){3})\b/gi, 'client: <IP>')
     .replace(/\b\d{4}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?\b/g, '<TS>')
@@ -443,20 +556,55 @@ function tryParseJsonLogLine(
       timestamp,
       timezone,
       hasMalformedTimestamp,
-      severity: mapRawSeverity(typeof lvlRaw === 'string' ? lvlRaw : null, message, httpStatus),
+      severity: mapRawSeverity(
+        typeof lvlRaw === 'string' ? lvlRaw : null,
+        message,
+        httpStatus
+      ),
       service: typeof svcRaw === 'string' && svcRaw.trim() ? svcRaw.trim() : defaultService,
       serviceExplicit: typeof svcRaw === 'string' && Boolean(svcRaw.trim()),
-      requestId: typeof parsed.request_id === 'string' ? parsed.request_id : typeof parsed.requestId === 'string' ? parsed.requestId : null,
-      traceId: typeof parsed.trace_id === 'string' ? parsed.trace_id : typeof parsed.traceId === 'string' ? parsed.traceId : null,
+      requestId:
+        typeof parsed.request_id === 'string'
+          ? parsed.request_id
+          : typeof parsed.requestId === 'string'
+          ? parsed.requestId
+          : null,
+      traceId:
+        typeof parsed.trace_id === 'string'
+          ? parsed.trace_id
+          : typeof parsed.traceId === 'string'
+          ? parsed.traceId
+          : null,
       httpMethod: typeof parsed.method === 'string' ? parsed.method : null,
-      endpoint: typeof parsed.path === 'string' ? parsed.path : typeof parsed.endpoint === 'string' ? parsed.endpoint : null,
+      endpoint:
+        typeof parsed.path === 'string'
+          ? parsed.path
+          : typeof parsed.endpoint === 'string'
+          ? parsed.endpoint
+          : null,
       httpStatus,
-      hostname: typeof parsed.host === 'string' ? parsed.host : typeof parsed.hostname === 'string' ? parsed.hostname : null,
+      hostname:
+        typeof parsed.host === 'string'
+          ? parsed.host
+          : typeof parsed.hostname === 'string'
+          ? parsed.hostname
+          : null,
       message,
     };
   } catch {
     return null;
   }
+}
+
+function sortEventsChronologically(list: ParsedLogEntry[]): ParsedLogEntry[] {
+  return [...list].sort((a, b) => {
+    const epochA = parseUtcComparableEpoch(a.timestamp, a.timezone);
+    const epochB = parseUtcComparableEpoch(b.timestamp, b.timezone);
+    if (epochA !== null && epochB !== null && epochA !== epochB) {
+      return epochA - epochB;
+    }
+    return a.lineNumber - b.lineNumber;
+  });
 }
 
 function buildCrossServiceCorrelation(
@@ -467,15 +615,17 @@ function buildCrossServiceCorrelation(
   if (!isMultiService) {
     const onlyService = detectedServices[0]?.name ?? 'the selected service';
     return {
+      status: 'single_service_only',
       isMultiService: false,
       detectedServices,
       correlatedChains: [],
-      dependencyHints: [],
-      limitationNote: `Single-service log coverage (${onlyService} only): cross-service cascading impact cannot be determined without logs from adjacent proxy, upstream, or downstream services.`,
+      observedSequences: [],
+      limitationNote: `Single-service log coverage (${onlyService} only): multi-service correlation was not performed, and cross-service cascading impact cannot be determined without logs from adjacent services.`,
     };
   }
 
   const chains: CorrelatedChain[] = [];
+  const observedSequences: string[] = [];
   const byRequestId = new Map<string, ParsedLogEntry[]>();
   const byTraceId = new Map<string, ParsedLogEntry[]>();
 
@@ -496,22 +646,36 @@ function buildCrossServiceCorrelation(
     map: Map<string, ParsedLogEntry[]>,
     type: 'request_id' | 'trace_id'
   ) => {
-    for (const [id, list] of map.entries()) {
-      const distinctServices = Array.from(new Set(list.map((e) => e.service)));
+    for (const [id, rawList] of map.entries()) {
+      const ordered = sortEventsChronologically(rawList);
+      const distinctServices: string[] = [];
+      for (const item of ordered) {
+        if (!distinctServices.includes(item.service)) {
+          distinctServices.push(item.service);
+        }
+      }
       if (distinctServices.length < 2) continue;
+
+      const seqLabel = `${distinctServices.join(' → ')} (via ${type === 'trace_id' ? 'Trace' : 'Request'} ${id})`;
+      if (observedSequences.length < 4 && !observedSequences.includes(seqLabel)) {
+        observedSequences.push(seqLabel);
+      }
+
       chains.push({
         correlationId: id,
         correlationType: type,
+        evidenceBasis: 'direct_id_correlation',
         services: distinctServices,
-        firstTimestamp: list.find((e) => e.timestamp)?.timestamp ?? null,
-        lastTimestamp: [...list].reverse().find((e) => e.timestamp)?.timestamp ?? null,
-        eventCount: list.length,
-        summary: `${distinctServices.join(' → ')} share ${type === 'request_id' ? 'Request ID' : 'Trace ID'} ${id} across ${list.length} events.`,
+        firstTimestamp: ordered.find((e) => e.timestamp)?.timestamp ?? null,
+        lastTimestamp: [...ordered].reverse().find((e) => e.timestamp)?.timestamp ?? null,
+        eventCount: ordered.length,
+        summary: `Direct ID correlation: ${distinctServices.join(' → ')} share ${type === 'request_id' ? 'Request ID' : 'Trace ID'} ${id} across ${ordered.length} events.`,
         causationNote:
-          'Shared identifier confirms these events belong to the same request/trace path; inspect timestamps and upstream responses to distinguish root cause from downstream symptom.',
-        events: list.slice(0, 8).map((e) => ({
+          'Direct shared identifier links these events to the same request/trace path; inspect timestamps, timezones, and error details to confirm causal direction rather than assuming it.',
+        events: ordered.slice(0, 8).map((e) => ({
           lineNumber: e.lineNumber,
           timestamp: e.timestamp ?? 'Unstamped',
+          timezone: e.timezone,
           service: e.service,
           role: classifyServiceRole(e.service),
           severity: e.severity,
@@ -524,26 +688,30 @@ function buildCrossServiceCorrelation(
   addIdChains(byTraceId, 'trace_id');
   addIdChains(byRequestId, 'request_id');
 
-  // If no explicit shared IDs exist, check temporal correlation across distinct erroring services
+  // If no explicit shared IDs exist, check temporal co-occurrence ONLY — never invent dependencies
   if (chains.length === 0) {
-    const errorEntries = entries.filter(
-      (e) => e.severity === 'critical' || e.severity === 'error' || e.severity === 'warning'
+    const errorEntries = sortEventsChronologically(
+      entries.filter(
+        (e) => e.severity === 'critical' || e.severity === 'error' || e.severity === 'warning'
+      )
     );
     const errorServices = Array.from(new Set(errorEntries.map((e) => e.service)));
     if (errorServices.length >= 2) {
       chains.push({
         correlationId: 'temporal-window-01',
         correlationType: 'temporal_window',
+        evidenceBasis: 'temporal_correlation_only',
         services: errorServices,
         firstTimestamp: errorEntries.find((e) => e.timestamp)?.timestamp ?? null,
         lastTimestamp: [...errorEntries].reverse().find((e) => e.timestamp)?.timestamp ?? null,
         eventCount: errorEntries.length,
-        summary: `Concurrent warnings/errors observed across ${errorServices.join(', ')} within the same incident window.`,
+        summary: `Temporal correlation only: warnings/errors co-occurred across ${errorServices.join(', ')} with no shared trace or request ID.`,
         causationNote:
-          'Temporal correlation only (no shared request_id/trace_id found): co-occurring failures suggest a possible dependency or shared resource, not proven causation.',
+          'Temporal correlation only (no shared trace_id or request_id found): co-occurring errors do NOT prove a service dependency or causal relationship.',
         events: errorEntries.slice(0, 8).map((e) => ({
           lineNumber: e.lineNumber,
           timestamp: e.timestamp ?? 'Unstamped',
+          timezone: e.timezone,
           service: e.service,
           role: classifyServiceRole(e.service),
           severity: e.severity,
@@ -553,47 +721,88 @@ function buildCrossServiceCorrelation(
     }
   }
 
-  // Infer directional dependency hints by role order: proxy -> application -> upstream/database
-  const proxies = detectedServices.filter((s) => s.role === 'proxy').map((s) => s.name);
-  const apps = detectedServices.filter((s) => s.role === 'application').map((s) => s.name);
-  const dbs = detectedServices
-    .filter((s) => s.role === 'database' || s.role === 'upstream')
-    .map((s) => s.name);
+  return {
+    status: chains.length > 0 ? 'multi_service_correlated' : 'multi_service_uncorrelated',
+    isMultiService: true,
+    detectedServices,
+    correlatedChains: chains.slice(0, 6),
+    observedSequences,
+    limitationNote:
+      chains.length === 0
+        ? 'Multiple services were detected in the logs, but no shared trace/request IDs or overlapping error windows linked them.'
+        : null,
+  };
+}
 
-  const dependencyHints: string[] = [];
-  if (proxies.length > 0 && apps.length > 0) {
-    dependencyHints.push(
-      `Proxy/Edge (${proxies.join(', ')}) → Application (${apps.join(', ')})`
+function buildTimezoneAudit(entries: ParsedLogEntry[]): TimezoneAudit {
+  const tzSet = new Set<string>();
+  let hasNaiveOuterTimestamps = false;
+  let hasEmbeddedMessageTimestamps = false;
+  let hasNaiveEmbeddedTimestamps = false;
+
+  for (const entry of entries) {
+    if (entry.timestamp) {
+      if (entry.timezone) {
+        tzSet.add(entry.timezone.toUpperCase());
+      } else {
+        hasNaiveOuterTimestamps = true;
+      }
+    }
+    if (entry.embeddedTimestamps.length > 0) {
+      hasEmbeddedMessageTimestamps = true;
+      for (const emb of entry.embeddedTimestamps) {
+        if (emb.timezone) {
+          tzSet.add(emb.timezone.toUpperCase());
+        } else {
+          hasNaiveEmbeddedTimestamps = true;
+        }
+      }
+    }
+  }
+
+  const observedTimezones = Array.from(tzSet);
+  const hasMixedTimezones = observedTimezones.length > 1;
+
+  const notes: string[] = [];
+  if (hasNaiveEmbeddedTimestamps) {
+    const outerDesc =
+      observedTimezones.length > 0 ? `(${observedTimezones.join(', ')})` : '(no explicit TZ)';
+    notes.push(
+      `Embedded message timestamps lack explicit timezone markers — do not assume they share the outer log timezone ${outerDesc} when computing elapsed time, token expiry deltas, or clock skew.`
     );
   }
-  if (apps.length > 0 && dbs.length > 0) {
-    dependencyHints.push(
-      `Application (${apps.join(', ')}) → Upstream/DB (${dbs.join(', ')})`
+  if (hasMixedTimezones) {
+    notes.push(
+      `Multiple timezone offsets/markers detected (${observedTimezones.join(', ')}); normalize all timestamps before computing cross-service elapsed durations or skew.`
     );
   }
-  if (proxies.length > 0 && apps.length === 0 && dbs.length > 0) {
-    dependencyHints.push(
-      `Proxy/Edge (${proxies.join(', ')}) → Upstream/DB (${dbs.join(', ')})`
+  if (hasNaiveOuterTimestamps && observedTimezones.length === 0 && entries.some((e) => e.timestamp)) {
+    notes.push(
+      'Log timestamps omit explicit timezone offsets; elapsed-time intervals assume all lines were emitted in the same clock/timezone.'
+    );
+  } else if (hasNaiveOuterTimestamps && observedTimezones.length > 0) {
+    notes.push(
+      `Some log lines omit timezone markers while others specify ${observedTimezones.join(', ')}; elapsed durations across stamped vs naive lines are qualified.`
     );
   }
 
   return {
-    isMultiService: true,
-    detectedServices,
-    correlatedChains: chains.slice(0, 6),
-    dependencyHints,
-    limitationNote: null,
+    observedTimezones,
+    hasNaiveOuterTimestamps,
+    hasEmbeddedMessageTimestamps,
+    hasNaiveEmbeddedTimestamps,
+    hasMixedTimezones,
+    qualificationNote: notes.length > 0 ? notes.join(' ') : null,
   };
 }
 
 /**
- * Full Version 3 preprocessing pipeline:
- * - Multi-format parsing (Nginx access/error, Java, Python, DB, Gateway, JSON, Generic)
- * - Rich metadata extraction (timestamp, timezone, PID, thread, request/trace ID, IP, HTTP, exception)
- * - Exact duplicate counting + diagnostic-preserving clustering (never merges unrelated errors)
- * - Automatic service detection + mismatch warning (never silently mutates selected service)
- * - Cross-service correlation (request/trace IDs + temporal windows)
- * - Honest signed token reduction / token overhead + measured processingTimeMs
+ * Full log preprocessing pipeline:
+ * - Accurate line accounting (physicalLines, nonEmptyLines, parsedEntries, condensedPatterns)
+ * - Multi-format parsing (Nginx, Java, Python, DB, Gateway, JSON, Generic)
+ * - Timezone preservation & embedded-timestamp timezone qualification
+ * - Consistent correlation over pseudonymized [TRACE_001]/[REQ_001] IDs
+ * - Adaptive payload selection (uses sanitized raw logs when condensed payload causes overhead)
  */
 export function processLogs(
   inputText: string,
@@ -609,8 +818,19 @@ export function processLogs(
     info: 0,
   };
 
+  const emptyTimezoneAudit: TimezoneAudit = {
+    observedTimezones: [],
+    hasNaiveOuterTimestamps: false,
+    hasEmbeddedMessageTimestamps: false,
+    hasNaiveEmbeddedTimestamps: false,
+    hasMixedTimezones: false,
+    qualificationNote: null,
+  };
+
   if (!inputText || !inputText.trim()) {
     return {
+      physicalLines: 0,
+      nonEmptyLines: 0,
       rawLines: 0,
       processedLines: 0,
       parsedEntries: 0,
@@ -619,6 +839,9 @@ export function processLogs(
       condensedPatterns: 0,
       rawEstimatedTokens: 0,
       compressedEstimatedTokens: 0,
+      effectiveLlmTokens: 0,
+      selectedPayloadMode: 'sanitized_raw',
+      selectedPayloadForLlm: '',
       tokenCountMethod: 'estimated_chars_div_4',
       tokenDelta: 0,
       tokenReductionPct: 0,
@@ -630,12 +853,14 @@ export function processLogs(
       detectedServices: [],
       serviceMismatch: null,
       crossServiceCorrelation: {
+        status: 'single_service_only',
         isMultiService: false,
         detectedServices: [],
         correlatedChains: [],
-        dependencyHints: [],
+        observedSequences: [],
         limitationNote: null,
       },
+      timezoneAudit: emptyTimezoneAudit,
       topClusters: [],
       allEntries: [],
       edgeCases: [],
@@ -644,9 +869,12 @@ export function processLogs(
     };
   }
 
-  const allRawLines = inputText.split(/\r?\n/);
-  const rawLines = allRawLines.length;
-  const rawEstimatedTokens = estimateTokens(inputText);
+  const allPhysicalLines = splitPhysicalLines(inputText);
+  const physicalLines = allPhysicalLines.length;
+  const nonEmptyLines = allPhysicalLines.filter((l) => l.trim().length > 0).length;
+  const rawLines = physicalLines;
+  const sanitizedRawTrimmed = inputText.trim();
+  const rawEstimatedTokens = estimateTokens(sanitizedRawTrimmed);
 
   let wasTruncated = false;
   let workingText = inputText;
@@ -655,7 +883,7 @@ export function processLogs(
     wasTruncated = true;
   }
 
-  let lines = workingText.split(/\r?\n/);
+  let lines = splitPhysicalLines(workingText);
   if (lines.length > MAX_LOG_LINES) {
     lines = lines.slice(0, MAX_LOG_LINES);
     wasTruncated = true;
@@ -753,7 +981,6 @@ export function processLogs(
         remainder = remainder.slice(tsResult.consumedLength).trim();
       }
 
-      // Detect service tag: [service-name] (avoid mistaking Java thread IDs or Nginx [warn]/[error] for service names)
       const bracketMatch = remainder.match(/^\[([a-zA-Z0-9._-]+)\]\s*/);
       if (
         bracketMatch &&
@@ -768,17 +995,18 @@ export function processLogs(
         service = meta.explicitService;
         serviceExplicitlyDetected = true;
       } else {
-        // Infer proxy/DB service from unmistakable native formats
         if (tsResult.isNginxClf || NGINX_BRACKET_SEV_REGEX.test(rawLine)) {
           service = 'nginx-edge';
           serviceExplicitlyDetected = true;
-        } else if (/\b(?:PostgreSQL|postgres|PSQLException)\b/i.test(rawLine) && /\b(?:UTC|GMT)\s+\[\d+\]/.test(rawLine)) {
+        } else if (
+          /\b(?:PostgreSQL|postgres|PSQLException)\b/i.test(rawLine) &&
+          /\b(?:UTC|GMT)\s+\[\d+\]/.test(rawLine)
+        ) {
           service = 'postgres-db';
           serviceExplicitlyDetected = true;
         }
       }
 
-      // Extract severity (Nginx [error]/[warn] or standard INFO/WARN/ERROR/CRITICAL)
       const nginxSev = remainder.match(NGINX_BRACKET_SEV_REGEX);
       const stdSev = remainder.match(SEVERITY_REGEX);
       if (nginxSev) {
@@ -794,7 +1022,6 @@ export function processLogs(
         severity = mapRawSeverity(null, remainder, meta.httpStatus);
       }
 
-      // Check again for [service-name] immediately after severity token (e.g. "INFO [payments-api] ...")
       if (!serviceExplicitlyDetected) {
         const postSevBracket = remainder.match(/^\[([a-zA-Z0-9._-]+)\]\s*/);
         if (
@@ -823,6 +1050,7 @@ export function processLogs(
     if (hasMissingTimestamp) missingTimestampCount += 1;
     if (hasMalformedTimestamp) malformedTimestampCount += 1;
 
+    const embeddedTimestamps = extractEmbeddedTimestamps(message);
     const templateSignature = normalizeToTemplate(message);
 
     const entry: ParsedLogEntry = {
@@ -835,6 +1063,7 @@ export function processLogs(
       timezone,
       hasMissingTimestamp,
       hasMalformedTimestamp,
+      embeddedTimestamps,
       severity,
       service,
       hostname: jsonEntry?.hostname ?? meta.hostname ?? tsResult.syslogHost,
@@ -863,7 +1092,7 @@ export function processLogs(
     }
   }
 
-  // Group into clusters WITHOUT merging unrelated errors (keyed by service + severity + exceptionType + httpStatus + template)
+  // Group into clusters WITHOUT merging unrelated errors
   const clusterMap = new Map<string, LogCluster>();
   const seenExactMessages = new Map<string, number>();
   let exactDuplicatesRemoved = 0;
@@ -871,7 +1100,6 @@ export function processLogs(
   for (const entry of entries) {
     severityCounts[entry.severity] += 1;
 
-    // Track exact duplicates (identical service + severity + message + stackTrace)
     const exactKey = `${entry.service}||${entry.severity}||${entry.message}||${entry.stackTrace ?? ''}`;
     const prevExact = seenExactMessages.get(exactKey) ?? 0;
     seenExactMessages.set(exactKey, prevExact + 1);
@@ -900,10 +1128,18 @@ export function processLogs(
       if (existing.sampleLineNumbers.length < 6) {
         existing.sampleLineNumbers.push(entry.lineNumber);
       }
-      if (entry.requestId && existing.requestIds.length < 5 && !existing.requestIds.includes(entry.requestId)) {
+      if (
+        entry.requestId &&
+        existing.requestIds.length < 5 &&
+        !existing.requestIds.includes(entry.requestId)
+      ) {
         existing.requestIds.push(entry.requestId);
       }
-      if (entry.traceId && existing.traceIds.length < 5 && !existing.traceIds.includes(entry.traceId)) {
+      if (
+        entry.traceId &&
+        existing.traceIds.length < 5 &&
+        !existing.traceIds.includes(entry.traceId)
+      ) {
         existing.traceIds.push(entry.traceId);
       }
       if (entry.stackTrace) {
@@ -992,6 +1228,8 @@ export function processLogs(
     effectiveServicesForCorrelation
   );
 
+  const timezoneAudit = buildTimezoneAudit(entries);
+
   const sortedClusters = Array.from(clusterMap.values()).sort((a, b) => {
     const sevDiff = SEVERITY_WEIGHT[b.severity] - SEVERITY_WEIGHT[a.severity];
     if (sevDiff !== 0) return sevDiff;
@@ -1009,13 +1247,20 @@ export function processLogs(
     entries.length - rankedClusters.length - exactDuplicatesRemoved
   );
 
-  // Build compact, high-evidence prompt payload
+  // Build compact, high-evidence condensed payload
   const payloadLines: string[] = [
     `SELECTED_SERVICE: ${selectedService}`,
-    `DETECTED_SERVICES: ${effectiveServicesForCorrelation.map((s) => `${s.name}(role=${s.role},entries=${s.entryCount},errors=${s.errorCount})`).join(', ')}`,
-    `COVERAGE: raw_lines=${rawLines}, entries=${entries.length}, exact_dups_removed=${exactDuplicatesRemoved}, unique_patterns=${rankedClusters.length}, critical=${severityCounts.critical}, error=${severityCounts.error}, warning=${severityCounts.warning}, info=${severityCounts.info}`,
-    '--- TOP UNIQUE PATTERNS (GROUPED WITH COUNTS, FIRST/LAST TIMESTAMPS, REPRESENTATIVE EVIDENCE & TRACES) ---',
+    `DETECTED_SERVICES: ${effectiveServicesForCorrelation.map((s) => `${s.name}(role=${s.role},events=${s.entryCount},errors=${s.errorCount})`).join(', ')}`,
+    `COVERAGE: physical_lines=${physicalLines}, non_empty_lines=${nonEmptyLines}, parsed_events=${entries.length}, exact_dups_removed=${exactDuplicatesRemoved}, unique_patterns=${rankedClusters.length}, critical=${severityCounts.critical}, error=${severityCounts.error}, warning=${severityCounts.warning}, info=${severityCounts.info}`,
   ];
+
+  if (timezoneAudit.qualificationNote) {
+    payloadLines.push(`TIMEZONE_QUALIFICATION: ${timezoneAudit.qualificationNote}`);
+  }
+
+  payloadLines.push(
+    '--- TOP UNIQUE PATTERNS (GROUPED WITH COUNTS, FIRST/LAST TIMESTAMPS, REPRESENTATIVE EVIDENCE & TRACES) ---'
+  );
 
   for (const cluster of topClusters) {
     const timeRange = cluster.firstSeen
@@ -1045,7 +1290,7 @@ export function processLogs(
     payloadLines.push('--- CROSS-SERVICE CORRELATIONS ---');
     for (const chain of crossServiceCorrelation.correlatedChains) {
       payloadLines.push(
-        `[${chain.correlationType}:${chain.correlationId}] services=${chain.services.join('->')} events=${chain.eventCount} | ${chain.summary}`
+        `[${chain.evidenceBasis}:${chain.correlationType}:${chain.correlationId}] services=${chain.services.join('->')} events=${chain.eventCount} | ${chain.summary}`
       );
     }
   }
@@ -1082,20 +1327,33 @@ export function processLogs(
     tokenDelta > 0 && compressedEstimatedTokens > 0 ? Math.min(99, rawPct) : rawPct;
   const isTokenOverhead = compressedEstimatedTokens > rawEstimatedTokens;
 
+  // Adaptive payload selection: never expand small sanitized inputs unnecessarily
+  const useSanitizedRaw =
+    !wasTruncated && compressedEstimatedTokens >= rawEstimatedTokens;
+  const selectedPayloadMode: SelectedPayloadMode = useSanitizedRaw
+    ? 'sanitized_raw'
+    : 'condensed';
+  const selectedPayloadForLlm = useSanitizedRaw
+    ? sanitizedRawTrimmed
+    : compressedPromptPayload;
+  const effectiveLlmTokens = useSanitizedRaw
+    ? rawEstimatedTokens
+    : compressedEstimatedTokens;
+
   const edgeCases: EdgeCaseNotice[] = [];
   if (wasTruncated) {
     edgeCases.push({
       code: 'oversized_truncated',
       title: 'Oversized payload capped safely',
       detail: `Input exceeded safety limits and was capped at ${lines.length.toLocaleString()} lines (${Math.round(MAX_LOG_CHARS / 1024)} KB).`,
-      count: Math.max(1, rawLines - lines.length),
+      count: Math.max(1, physicalLines - lines.length),
     });
   }
   if (foldedTracebackLines > 0) {
     edgeCases.push({
       code: 'multiline_tracebacks',
       title: 'Multiline stack traces preserved',
-      detail: `${foldedTracebackLines} stack-trace continuation lines attached to their parent exceptions.`,
+      detail: `${foldedTracebackLines} stack-trace continuation lines folded into their parent logical events.`,
       count: foldedTracebackLines,
     });
   }
@@ -1113,6 +1371,14 @@ export function processLogs(
       title: 'Missing timestamps normalized',
       detail: `${missingTimestampCount} entries lacked timestamps and were preserved as Unstamped.`,
       count: missingTimestampCount,
+    });
+  }
+  if (timezoneAudit.qualificationNote) {
+    edgeCases.push({
+      code: 'timezone_incomplete',
+      title: 'Timezone qualification active',
+      detail: timezoneAudit.qualificationNote,
+      count: Math.max(1, timezoneAudit.observedTimezones.length),
     });
   }
   if (malformedLineCount > 0) {
@@ -1136,6 +1402,8 @@ export function processLogs(
   const errorCount = severityCounts.critical + severityCounts.error;
 
   return {
+    physicalLines,
+    nonEmptyLines,
     rawLines,
     processedLines: lines.length,
     parsedEntries: entries.length,
@@ -1144,6 +1412,9 @@ export function processLogs(
     condensedPatterns: rankedClusters.length,
     rawEstimatedTokens,
     compressedEstimatedTokens,
+    effectiveLlmTokens,
+    selectedPayloadMode,
+    selectedPayloadForLlm,
     tokenCountMethod: 'estimated_chars_div_4',
     tokenDelta,
     tokenReductionPct,
@@ -1155,6 +1426,7 @@ export function processLogs(
     detectedServices,
     serviceMismatch,
     crossServiceCorrelation,
+    timezoneAudit,
     topClusters,
     allEntries: entries,
     edgeCases,

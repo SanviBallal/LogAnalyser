@@ -54,32 +54,47 @@ export function RedactionAuditView({
       </section>
 
       {/* Pipeline Verification Note */}
-      <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0E1525] flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
-          <ShieldCheck
-            className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
-            aria-hidden="true"
-          />
-          <span>
-            API credentials stay exclusively in server-side{' '}
-            <code className="font-mono">process.env.GEMINI_API_KEY</code> via{' '}
-            <code className="font-mono">/api/analyze</code>.
-          </span>
+      <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0E1525] space-y-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+            <ShieldCheck
+              className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
+              aria-hidden="true"
+            />
+            <span>
+              API credentials stay exclusively in server-side{' '}
+              <code className="font-mono">process.env.GEMINI_API_KEY</code> via{' '}
+              <code className="font-mono">/api/analyze</code>.
+            </span>
+          </div>
+          <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-3">
+            <span>Client masks: {redaction.totalRedactions}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Server masks:{' '}
+              {serverRedactionsApplied === null ? 'Awaiting run' : serverRedactionsApplied}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Prompt-injection flags:{' '}
+              {Math.max(
+                redaction.promptInjectionFindings.length,
+                serverPromptInjectionsFlagged ?? 0
+              )}
+            </span>
+          </div>
         </div>
-        <div className="font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-3">
-          <span>Client masks: {redaction.totalRedactions}</span>
-          <span aria-hidden="true">·</span>
+
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
           <span>
-            Server masks:{' '}
-            {serverRedactionsApplied === null ? 'Awaiting run' : serverRedactionsApplied}
+            Consistent correlation-preserving pseudonymization (ephemeral mapping never
+            exposed):
           </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            Prompt-injection flags:{' '}
-            {Math.max(
-              redaction.promptInjectionFindings.length,
-              serverPromptInjectionsFlagged ?? 0
-            )}
+          <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+            Users: {redaction.pseudonymizedCounts.user} · Sessions:{' '}
+            {redaction.pseudonymizedCounts.session} · Traces:{' '}
+            {redaction.pseudonymizedCounts.trace} · Requests:{' '}
+            {redaction.pseudonymizedCounts.request}
           </span>
         </div>
       </div>
