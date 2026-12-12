@@ -1,0 +1,6 @@
+{
+  "name": "SignalTrace — On-Call Incident Log Analyzer",
+  "description": "High-contrast SRE incident workbench with live log compression, automatic secret redaction, collapsible severity timelines, confidence-ranked root-cause analysis, and planted-cause benchmarking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
